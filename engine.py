@@ -141,10 +141,29 @@ def simulate(m,code,shock_type,amount,project='مشروع جديد',constraints=
     totals.update({'الصدمة المطلوبة':float(requested_amount),'الصدمة النهائية':float(f.sum()),'الإنتاج غير المقيد':float(x0.sum()),'الصدمة المنفذة':float(primary.sum()),'الاستثمار المنفذ':float(primary.sum()),'توافر الكهرباء %':elec*100,'توافر الوقود والغاز %':fuel*100,'توافر المياه %':water*100,'تغير سعر الصرف %':fx*100,'نمو الطلب الخارجي %':ext_growth*100,'نمو الدخل المحلي %':domestic_growth*100})
     return df,totals,{'القطاع':code,'نوع الصدمة':shock_type,'نوع المشروع':project,**constraints}
 
-def screen_all_sectors(m,amount,project='مشروع جديد',constraints=None,params=None):
+def simulate_project_mix(m,code,amount,project_mix,constraints=None,params=None):
+    if not project_mix or abs(sum(project_mix.values())-100)>1e-6:
+        raise ValueError('مجموع نسب توزيع الاستثمار يجب أن يساوي 100%.')
+    parts=[]
+    for project,share in project_mix.items():
+        if share<0 or share>100: raise ValueError('نسب توزيع الاستثمار يجب أن تكون بين 0 و100%.')
+        if share>0:
+            parts.append(simulate(m,code,'زيادة الاستثمار',amount*share/100,project,constraints,params))
+    if not parts: raise ValueError('يجب تخصيص الاستثمار لنوع مشروع واحد على الأقل.')
+    df=parts[0][0].copy()
+    for col in df.columns:
+        if col not in ('رمز القطاع','القطاع'):
+            df[col]=sum(part[0][col].to_numpy(float) for part in parts)
+    totals={k:sum(part[1][k] for part in parts) for k in parts[0][1]}
+    return df,totals,{'توزيع الاستثمار حسب نوع المشروع':dict(project_mix),**(constraints or {})}
+
+def screen_all_sectors(m,amount,project='مشروع جديد',constraints=None,params=None,project_mix=None):
     rows=[]
     for code in m['codes']:
-        df,t,controls=simulate(m,code,'زيادة الاستثمار',amount,project,constraints,params)
+        if project_mix:
+            df,t,controls=simulate_project_mix(m,code,amount,project_mix,constraints,params)
+        else:
+            df,t,controls=simulate(m,code,'زيادة الاستثمار',amount,project,constraints,params)
         rows.append({'رمز القطاع':code,'القطاع':m['names'][m['codes'].index(code)],**t})
     return pd.DataFrame(rows)
 

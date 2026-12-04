@@ -61,3 +61,19 @@ def test_direct_output_shock_is_nonnegative_and_targets_sector():
     assert (d['الصدمة النهائية']>=-1e-10).all()
     row=d.loc[d['رمز القطاع']=='S04'].iloc[0]
     assert abs(row['التغير في الإنتاج']-1000)<1e-7
+
+def test_mixed_project_allocation_single_sector_and_all_sectors():
+    from engine import simulate_project_mix
+    mix={'مشروع جديد':40,'تحديث مشروع قائم':30,'إعادة تأهيل':20,'توسعة مشروع قائم':10}
+    d,t,c=simulate_project_mix(M,'S04',1000,mix)
+    assert abs(t['الاستثمار الأولي']-1000)<1e-6
+    assert c['توزيع الاستثمار حسب نوع المشروع']==mix
+    s=screen_all_sectors(M,1000,project_mix=mix)
+    assert len(s)==15 and np.allclose(s['الاستثمار الأولي'],1000)
+
+def test_mixed_project_allocation_rejects_bad_weights():
+    from engine import simulate_project_mix
+    try:
+        simulate_project_mix(M,'S04',1000,{'مشروع جديد':60,'تحديث مشروع قائم':30})
+        assert False,'Expected allocation sum validation'
+    except ValueError: pass
