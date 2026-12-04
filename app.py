@@ -1,179 +1,106 @@
 import streamlit as st
-import pandas as pd, numpy as np, plotly.express as px
-from pathlib import Path
-from io import BytesIO
-from datetime import datetime
-import tempfile, os
-from engine import load_model, multipliers, simulate, screen_all_sectors, weighted_ranking
+import pandas as pd
+import numpy as np
+import io
+from model2 import *
+from engine import DEFAULT_BOOK,multipliers
+st.set_page_config(page_title='IIPS v2.2',layout='wide')
+lang=st.sidebar.radio('Language / اللغة',['العربية','English']); ar=lang=='العربية'
+def t(a,b): return a if ar else b
+if ar: st.markdown('<style>[data-testid="stAppViewContainer"]{direction:rtl;text-align:right}</style>',unsafe_allow_html=True)
+st.title(t('المنصة العراقية لتخطيط السياسات الصناعية','Iraq Industrial Policy Planning Platform')+' | v2.2')
+st.caption(t('نموذج تدريبي ثابت المعاملات؛ القيم النقدية بمليون دينار بأسعار الأساس 2024. الافتراضات غير موثقة.','Training model; monetary values in million IQD at 2024 base prices. Assumptions are illustrative.'))
+if 'm2' not in st.session_state:
+    m=load_model(); st.session_state.m2=m; st.session_state.c2=defaults(m); st.session_state.targets2=baseline(m)*np.array([1.2,1.2,1.2,.8,1.2]); st.session_state.years2=[2030]*5; st.session_state.fx2=0.; st.session_state.cap2=None; st.session_state.saved2={}
+m=st.session_state.m2;c=st.session_state.c2; fx=st.session_state.fx2; cap=st.session_state.cap2; base=baseline(m); gap=(st.session_state.targets2-base)*SIGN
+names=m['names']; goals=GOALS if ar else ['Output','Value added','Exports','Imports','Jobs']; pages=['عرض البيانات','تحديث البيانات','القيود والخصائص','الحساسية والمخاطر','الأهداف الوطنية','السيناريو التفصيلي','المقارنة القطاعية','المفاضلة متعددة الأهداف','التخطيط الاستثماري','النتائج المحفوظة']; en=['Data','Update data','Constraints','Sensitivity and risk','National targets','Single scenario','Sector comparison','Multi-objective ranking','Investment planning','Saved results']; page=st.sidebar.radio(t('القائمة','Navigation'),range(len(pages)),format_func=lambda i:t(pages[i],en[i])); st.header(t(pages[page],en[page]))
+def save(df,key):
+    st.download_button(t('تنزيل النتائج CSV','Download CSV'),df.to_csv(index=False).encode('utf-8-sig'),key+'.csv',key='dl'+key)
+    if st.button(t('حفظ النتائج','Save results'),key='sv'+key): st.session_state.saved2[key]=df.copy(); st.success(t('تم الحفظ في الجلسة','Saved in session'))
+def result(e): return pd.DataFrame({t('المؤشر','Indicator'):goals,t('الأثر','Impact'):e,t('التغير %','Change %'):np.divide(e,base,out=np.zeros(5),where=base!=0)*100,t('المساهمة %','Contribution %'):contributions(e,gap)})
+def show(df,key): st.dataframe(df,use_container_width=True); save(df,key)
+def groups():
+    return {'Baseline':pd.DataFrame({'code':m['codes'],'sector':names,'output':m['baseline'],'va':m['baseline']*m['va'],'exports':m['baseline']*m['export'],'imports':m['baseline']*m['imports'],'jobs':m['baseline']*m['jobs']/1000}),'Coefficients':pd.DataFrame({k:m[k] for k in ['va','export','imports','jobs','investment']},index=m['codes']).rename_axis('code').reset_index(),'Z':pd.DataFrame(m['A']*m['baseline'][None,:],columns=m['codes']).assign(code=m['codes']),'A':pd.DataFrame(m['A'],columns=m['codes']).assign(code=m['codes']),'B':pd.DataFrame(m['B'],columns=m['codes']).assign(code=m['codes']),'L':pd.DataFrame(m['L'],columns=m['codes']).assign(code=m['codes']),'Multipliers':multipliers(m),'Elasticities':m['elasticity']}
+if page in [0,1]:
+    gs=groups(); k=st.selectbox(t('مجموعة البيانات','Data group'),list(gs)); df=gs[k]; st.caption(t('سنة الأساس 2024؛ المرونات افتراضات تدريبية؛ المضاعفات ومعكوس ليونتيف مشتقة.','2024 baseline; elasticities illustrative; multipliers and inverse derived.')); st.dataframe(pd.DataFrame({'Indicator':df.columns,'Definition':[{'output':'Gross output','va':'Value added','jobs':'Employment / coefficient per billion IQD','imports':'Intermediate imports','exports':'Exports','code':'Sector identifier'}.get(x,str(x)) for x in df.columns]})); show(df,k)
+    if page==1 and k not in ['L','Multipliers','A','Coefficients']:
+        u=st.file_uploader('CSV',type=['csv'],key='up'+k)
+        if u and st.button(t('اعتماد التحديث','Apply update')):
+            try:
+                d=pd.read_csv(u); mm=m.copy(); assert list(d.columns)==list(df.columns) and len(d)==15
+                assert d.iloc[:,list(df.columns).index('code') if 'code' in df else 0].astype(str).tolist()==m['codes']
+                if k=='Baseline':
+                    mm['baseline']=d.output.to_numpy(float); assert np.all(mm['baseline']>0)
+                    for col,key in [('va','va'),('exports','export'),('imports','imports'),('jobs','jobs')]: mm[key]=d[col].to_numpy(float)/mm['baseline']*(1000 if key=='jobs' else 1)
+                elif k=='Coefficients':
+                    for key in ['va','export','imports','jobs','investment']: mm[key]=d[key].to_numpy(float)
+                elif k in ['Z','B']:
+                    key='A' if k=='Z' else 'B'; mm[key]=d[m['codes']].to_numpy(float)/(mm['baseline'][None,:] if k=='Z' else 1); assert np.all(mm[key]>=0)
+                    assert max(abs(np.linalg.eigvals(mm['A'])))<1 and np.allclose(mm['B'].sum(0),1); mm['L']=np.linalg.inv(np.eye(15)-mm['A'])
+                else: mm['elasticity']=d
+                assert all(np.isfinite(mm[key]).all() and np.all(mm[key]>=0) for key in ['baseline','va','export','imports','jobs','investment']); matrices(mm,c,fx); st.session_state.m2=mm; st.session_state.pop('ranking2',None); st.rerun()
+            except Exception as e: st.error(str(e) or 'Invalid data')
+    elif page==1: st.info(t('يتم إعادة الحساب تلقائياً','Automatically recalculated'))
+elif page==2:
+    cols=['code','electricity','gas','water','labor','government','new']; d=st.data_editor(c[cols],disabled=['code'],key='constraints_editor'); d['private']=100-d.government; d['rehab']=100-d.new; st.dataframe(d); limit=st.number_input(t('سقف التمويل الحكومي (صفر = بلا سقف)','Public funding cap (0 = unlimited)'),min_value=0.,value=float(cap or 0))
+    if st.button(t('اعتماد القيود','Apply constraints')):
+        try:
+            cc=c.copy(); cc[cols]=d[cols]; validate(m,cc); st.session_state.c2=cc; st.session_state.cap2=limit or None; st.session_state.pop('ranking2',None); st.rerun()
+        except Exception as e: st.error(str(e))
+    save(d,'constraints')
+elif page==3:
+    f=st.number_input(t('تغير سعر الصرف %','Exchange rate change %'),-90.,100.,float(fx)); cols=['code','foreign_intermediate','foreign_capital']; d=st.data_editor(c[cols],disabled=['code']);
+    if st.button(t('اعتماد المخاطر','Apply risks')):
+        try:
+            cc=c.copy(); cc[cols]=d; validate(m,cc); st.session_state.c2=cc; st.session_state.fx2=f; st.session_state.pop('ranking2',None); st.rerun()
+        except Exception as e: st.error(str(e))
+    i=st.selectbox(t('القطاع','Sector'),range(15),format_func=lambda i:names[i]); a=st.number_input(t('استثمار الاختبار','Test investment'),min_value=0.,value=1000000.); out=pd.DataFrame([run(m,c,np.eye(15)[i]*a,fx=z,govcap=cap)['effects'] for z in [max(-90,fx-10),fx,fx+10]],columns=goals); out.insert(0,'FX %',[max(-90,fx-10),fx,fx+10]); show(out,'risk')
+elif page==4:
+    d=st.data_editor(pd.DataFrame({'goal':goals,'baseline':base,'base year':2024,'target':st.session_state.targets2,'target year':st.session_state.years2}),disabled=['goal','baseline','base year']);
+    if st.button(t('اعتماد الأهداف','Apply targets')):
+        if np.all((d.target.to_numpy()-base)*SIGN>0) and np.all(d['target year']>2024) and d['target year'].nunique()==1: st.session_state.targets2=d.target.to_numpy(); st.session_state.years2=d['target year'].tolist(); st.session_state.pop('ranking2',None); st.rerun()
+        else: st.error(t('تحقق من اتجاه الأهداف والسنوات','Check target direction and years'))
+    save(d,'targets')
+elif page in [5,6,7]:
+    if page==7:
+        w=np.array([st.number_input(g,0.,100.,value=None,key='w'+str(i)) or 0 for i,g in enumerate(goals)])/100
+    shock=st.selectbox(t('الصدمة','Shock'),SHOCKS,format_func=lambda s:s if ar else ['Investment','Direct output','Exports','Import substitution','Final demand'][SHOCKS.index(s)]); a=st.number_input(t('القيمة (مليون دينار)','Amount (million IQD)'),min_value=0.,value=1000000.)
+    if page==5:
+        i=st.selectbox(t('القطاع','Sector'),range(15),format_func=lambda i:names[i]); r=run(m,c,np.eye(15)[i]*a,shock,fx,cap); show(result(r['effects']),'single'); st.write('Execution ratio',r['scale']); st.bar_chart(pd.DataFrame({'sector':names,'output':r['x']}).set_index('sector'))
+    else:
+        e=compare(m,c,a,shock,fx,cap); p=contributions(e,gap); df=pd.DataFrame({'sector':names})
+        for j,g in enumerate(goals): df[g]=e[:,j]; df[g+' %']=p[:,j]; df[g+' Δ%']=e[:,j]/base[j]*100 if base[j] else 0
+        if page==7:
+            if not np.isclose(w.sum(),1): st.warning(t('مجموع الأوزان يجب أن يكون 100%','Weights must total 100%')); st.stop()
+            score=p@w; idx=np.argsort(-score)[:5]; df['score']=score; df=df.sort_values('score',ascending=False); st.session_state.ranking2=(idx,w,score,a); st.subheader(t('أفضل خمسة قطاعات','Top five sectors')); st.dataframe(df.head(5)); r=run(m,c,np.isin(np.arange(15),idx)*a,shock,fx,cap); show(result(r['effects']),'top5_joint')
+        show(df,'ranking' if page==7 else 'comparison')
+elif page==8:
+    if 'ranking2' not in st.session_state: st.info(t('أكمل المفاضلة أولاً','Complete ranking first')); st.stop()
+    _,w,_,trial=st.session_state.ranking2
+    score=contributions(compare(m,c,trial,SHOCKS[0],fx,cap),gap)@w; idx=np.argsort(-score)[:5]
+    st.caption(t('ترتيب القطاعات وفق صدمة استثمارية موحدة. الميزانية تشمل الاستثمار الأولي والتكميلي.','Ranking uses a common investment shock. Budget includes primary and complementary investment.'))
+    mode=st.radio(t('منهج التخطيط','Planning method'),['budget','targets'],format_func=lambda k:t('ميزانية متاحة','Available budget') if k=='budget' else t('تحقيق الأهداف الوطنية','Meet national targets'))
+    budget=st.number_input(t('إجمالي الميزانية (مليون دينار)','Total budget (million IQD)'),min_value=0.,value=10000000.) if mode=='budget' else None
+    if mode=='targets': st.caption(t('يحسب النموذج الحد الأدنى لكل توزيع ثابت؛ عند التعذر يعرض أقصى تنفيذ ممكن والفجوات المتبقية.','Minimum investment for each fixed allocation; if infeasible, maximum feasible execution and remaining gaps are shown.'))
+    custom=np.array([st.number_input(names[i],0.,100.,20.,key='custom'+str(i)) for i in idx])/100
+    if not np.isclose(custom.sum(),1): st.warning(t('مجموع النسب يجب أن يساوي 100%','Shares must total 100%')); st.stop()
+    methods=allocation_methods(score[idx],custom)
+    if np.maximum(score[idx],0).sum()==0: st.warning(t('لا توجد درجات موجبة؛ التوزيع النسبي يعود إلى المتساوي','No positive scores; proportional falls back to equal'))
+    labels=dict(zip(methods,[t('متساوي','Equal'),t('وفق المؤشر المركب','Composite proportional'),t('تحكمي','Custom')]))
+    rows=[]; plans={}
+    for k,s in methods.items():
+        r=fixed_budget_plan(m,c,idx,s,budget,fx,cap) if mode=='budget' else target_plan(m,c,idx,s,gap,fx,cap)
+        p=contributions(r['effects'],gap); row={'plan':labels[k],'primary':r['primary'],'complementary':r['complementary'],'total':r['total_investment'],'public primary':r['public'],'private primary':r['private'],**dict(zip(goals,p)),'score':p@w}
+        if mode=='budget': row['unused budget']=max(0,budget-r['total_investment'])
+        else: row.update({'all targets feasible':r['feasible'],'theoretical total':r['theoretical_total'] if np.isfinite(r['theoretical_total']) else None,'maximum feasible total':r['maximum_total']})
+        rows.append(row); plans[k]=r
+    df=pd.DataFrame(rows); show(df,'plans'); st.bar_chart(df.set_index('plan')[goals]); k=st.selectbox(t('اختيار الخطة','Select plan'),list(plans),format_func=lambda k:labels[k]); r=plans[k]
+    show(pd.DataFrame({'sector':[names[i] for i in idx],'share %':methods[k]*100,'primary':r['allocation'][idx]}),'allocation'); detail=result(r['effects']); detail['remaining gap']=np.maximum(0,gap-SIGN*r['effects']); show(detail,'selected_plan')
+    if mode=='targets':
+        st.subheader(t('الاستثمار النظري المطلوب لكل هدف','Theoretical investment by goal'))
+        show(pd.DataFrame({'goal':goals,'required total':np.where(np.isfinite(r['required_by_goal']),r['required_by_goal'],np.nan),'reachable per unit':np.isfinite(r['required_by_goal'])}),'target_requirements')
+        if not r['feasible']: st.warning(t('لا يمكن تحقيق جميع الأهداف بهذا التوزيع ضمن القيود الحالية.','All targets cannot be achieved with this allocation under current constraints.'))
+    st.caption(t('التمويل الحكومي والخاص المعروض للاستثمار الأولي فقط؛ التمويل التكميلي غير موزع. الأثر هو أثر الإنفاق وليس توقع تشغيل المصانع.','Funding split covers primary investment only. Impacts are spending effects, not factory operating forecasts.'))
 
-st.set_page_config(page_title='IIPS | Iraq Industrial Policy Simulator',page_icon='🏭',layout='wide')
-if 'lang' not in st.session_state: st.session_state.lang='العربية'
-lang=st.sidebar.radio('Language / اللغة',['العربية','English'],horizontal=True)
-ar=lang=='العربية'; direction='rtl' if ar else 'ltr'
-st.markdown(f'''<style>html,body,[data-testid="stAppViewContainer"],[data-testid="stSidebar"],.stApp{{direction:{direction};}} [data-testid="stMarkdownContainer"], [data-testid="stWidgetLabel"]{{text-align:{'right' if ar else 'left'};}} div[data-testid="stDataFrame"]{{direction:{direction};}} .block-container{{padding-top:1.2rem;}}</style>''',unsafe_allow_html=True)
-BASE=Path(__file__).with_name('Iraq_Industrial_Policy_Simulation_Investment_Reconciled.xlsx')
-if 'book_path' not in st.session_state: st.session_state.book_path=str(BASE)
-if 'cases' not in st.session_state: st.session_state.cases=[]
-@st.cache_resource
-def get_model(path): return load_model(path)
-try: model=get_model(st.session_state.book_path)
-except Exception as e: st.error(f'تعذر تحميل قاعدة البيانات: {e}'); st.stop()
-T={
-'عرض البيانات':'عرض البيانات','تحديث البيانات':'تحديث البيانات','القيود والمعاملات':'إعداد القيود والمرونات','تحليل سيناريو':'تحليل سيناريو تفصيلي','مقارنة القطاعات':'المقارنة القطاعية الشاملة','المفاضلة':'المفاضلة متعددة الأهداف','مقارنة السيناريوهات':'مقارنة السيناريوهات','النتائج والتقارير':'النتائج والرسوم والتقارير'} if ar else {
-'عرض البيانات':'Data Overview','تحديث البيانات':'Update Data','القيود والمعاملات':'Constraints & Elasticities','تحليل سيناريو':'Scenario Analysis','مقارنة القطاعات':'Cross-Sector Screening','المفاضلة':'Multi-Objective Ranking','مقارنة السيناريوهات':'Scenario Comparison','النتائج والتقارير':'Results & Reports'}
-if 'nav_page' not in st.session_state: st.session_state.nav_page=list(T.values())[0]
-def _go_weights(): st.session_state.nav_page=T['المفاضلة']
-page=st.sidebar.radio('القائمة الرئيسية' if ar else 'Main menu',list(T.values()),key='nav_page')
-rev={v:k for k,v in T.items()}; key=rev[page]
-st.sidebar.caption('IIPS v1.0 | 15-sector IO model')
-st.title('منصة محاكاة السياسات الصناعية العراقية' if ar else 'Iraq Industrial Policy Simulator')
-st.caption('Industrial Policy Design, Simulation & Decision Support')
-fmt=lambda x:f'{x:,.2f}'
-sector_labels=[f"{c} – {n}" for c,n in zip(model['codes'],model['names'])]
-label_to_code=dict(zip(sector_labels,model['codes']))
-
-if key=='عرض البيانات':
- st.header(T[key]); st.subheader('مؤشرات قاعدة البيانات' if ar else 'Database indicators')
- a,b,c,d=st.columns(4); a.metric('القطاعات' if ar else 'Sectors','15'); b.metric('مصفوفة A','15 × 15'); c.metric('مصفوفة B','15 × 15'); d.metric('معكوس L','15 × 15')
- st.info(('ملف البيانات الحالي: '+Path(st.session_state.book_path).name) if ar else ('Current workbook: '+Path(st.session_state.book_path).name))
- data=pd.DataFrame({'رمز القطاع':model['codes'],'القطاع':model['names'],'الإنتاج الأساسي (مليون د.ع)':model['baseline'],'معامل القيمة المضافة':model['va'],'معامل الصادرات':model['export'],'معامل الواردات':model['imports'],'معامل العمالة':model['jobs'],'معامل الاستثمار':model['investment']})
- st.subheader('البيانات القطاعية' if ar else 'Sector data'); st.dataframe(data,use_container_width=True,hide_index=True)
- for title,mat in [('مصفوفة المدخلات الوسيطة A',model['A']),('مصفوفة توزيع الاستثمار B',model['B']),('معكوس ليونتيف L',model['L'])]:
-  with st.expander(title): st.dataframe(pd.DataFrame(mat,index=model['names'],columns=model['names']),use_container_width=True)
- st.subheader('المضاعفات القطاعية' if ar else 'Sector multipliers'); st.dataframe(multipliers(model),use_container_width=True,hide_index=True)
-
-elif key=='تحديث البيانات':
- st.header(T[key]); st.markdown('ارفع ملف Excel المحدث. يتولى التطبيق قراءة الأوراق وإعادة حساب A وL والمضاعفات والتحقق من الاتساق تلقائياً.' if ar else 'Upload an updated Excel workbook. The application recalculates A, L and multipliers and validates the workbook automatically.')
- st.markdown('**قاموس البيانات:** اسم البيان، التعريف، وحدة القياس، سنة القياس. لا تُطلب معادلات أو معاملات محسوبة من المستخدم.' if ar else '**Data dictionary:** variable, definition, unit and reference year. Users do not enter formulas or calculated coefficients.')
- uploaded=st.file_uploader('ملف Excel' if ar else 'Excel workbook',type=['xlsx'])
- if uploaded:
-  with tempfile.NamedTemporaryFile(delete=False,suffix='.xlsx') as tmp: tmp.write(uploaded.getvalue()); p=tmp.name
-  try:
-   candidate=load_model(p)
-   bsum=candidate['B'].sum(axis=0); inv_err=np.max(np.abs((np.eye(15)-candidate['A'])@candidate['L']-np.eye(15)))
-   st.success('تمت قراءة الملف بنجاح.' if ar else 'Workbook loaded successfully.')
-   st.write({'عدد القطاعات':len(candidate['codes']),'أبعاد A':candidate['A'].shape,'أبعاد B':candidate['B'].shape,'أقصى انحراف لمجموع أعمدة B':float(np.max(np.abs(bsum-1))),'خطأ اختبار معكوس ليونتيف':float(inv_err)})
-   if np.max(np.abs(bsum-1))<1e-6 and inv_err<1e-7:
-    if st.button('اعتماد قاعدة البيانات الجديدة' if ar else 'Adopt new database',type='primary'):
-     st.session_state.book_path=p; get_model.clear(); st.rerun()
-   else: st.error('فشل التحقق؛ لم يتم اعتماد الملف.' if ar else 'Validation failed; workbook not adopted.')
-  except Exception as e: st.error(f'الملف غير متوافق أو يحتوي أخطاء: {e}')
- st.warning('يجب أن يحتوي المصنف على أوراق النموذج الأساسية وبنية القطاعات الخمسة عشر. يحتفظ التطبيق بالنسخة الحالية حتى اعتماد النسخة الجديدة.' if ar else 'Workbook must retain the required model sheets and 15-sector structure. The current version remains active until adoption.')
-
-elif key=='القيود والمعاملات':
- st.header(T[key]); st.caption('القيم الأولية استرشادية تدريبية قطاعية وليست تقديرات عراقية موثقة. يمكن تحريرها هنا وحفظها ضمن السيناريو.')
- edited=st.data_editor(model['elasticity'],use_container_width=True,num_rows='fixed',key='elastic_editor')
- st.session_state.elasticity=edited
- st.subheader('القيود الاقتصادية' if ar else 'Economic constraints')
- c1,c2,c3=st.columns(3)
- with c1: electricity=st.slider('توافر الكهرباء %',0,100,100); fuel=st.slider('توافر الوقود والغاز %',0,100,100)
- with c2: water=st.slider('توافر المياه %',0,100,100); labor=st.slider('توافر العمالة %',0,100,100)
- with c3: fx=st.slider('تغير سعر الصرف %',-30,60,0); passfx=st.slider('تمرير سعر الصرف للواردات %',0,100,65)
- st.caption('مرونة تمرير الصرف القطاعية موجودة في جدول المعاملات؛ هذا المدخل العام يضبط صدمة الصرف. ')
-
-elif key=='تحليل سيناريو':
- st.header(T[key]);
- with st.form('single'):
-  sec=st.selectbox('القطاع المستهدف',sector_labels,index=3); typ=st.selectbox('نوع الصدمة',['زيادة الاستثمار','زيادة الطلب النهائي','زيادة الإنتاج المباشر']); project=st.selectbox('نوع المشروع',['مشروع جديد','تحديث مشروع قائم','إعادة تأهيل','توسعة مشروع قائم']); amount=st.number_input('قيمة الصدمة (مليون دينار عراقي)',min_value=0.0,value=1000.0,step=100.0)
-  split_on=st.checkbox('تقسيم الاستثمار بين أنواع المشروعات بدلاً من تخصيصه لنوع واحد')
-  project_mix={}
-  if split_on:
-   st.caption('حدد نسب توزيع إجمالي الاستثمار؛ يجب أن يساوي مجموعها 100%.')
-   mixcols=st.columns(4); project_names=['مشروع جديد','تحديث مشروع قائم','إعادة تأهيل','توسعة مشروع قائم']; defaults=[25.0,25.0,25.0,25.0]
-   for j,n in enumerate(project_names): project_mix[n]=mixcols[j].number_input(n+' %',min_value=0.0,max_value=100.0,value=defaults[j],step=5.0,key='single_mix_'+str(j))
-   if abs(sum(project_mix.values())-100)>1e-6: st.warning('يجب أن يساوي مجموع نسب توزيع الاستثمار 100%.')
-  st.markdown('**القيود والافتراضات**'); c1,c2,c3=st.columns(3)
-  with c1: gov=st.slider('حصة التمويل الحكومي %',0,100,30); cap_on=st.checkbox('تفعيل سقف الاستثمار الحكومي'); cap=st.number_input('سقف الاستثمار الحكومي (مليون د.ع)',min_value=0.0,value=10000.0,disabled=not cap_on)
-  with c2: elec=st.slider('توافر الكهرباء %',0,100,100); gas=st.slider('توافر الوقود والغاز %',0,100,100)
-  with c3: water=st.slider('توافر المياه %',0,100,100); labor=st.slider('توافر العمالة %',0,100,100)
-  fx=st.slider('تغير سعر الصرف %',-30,60,0); sub=st.slider('هدف إحلال الواردات %',0,100,0)
-  ext_growth=st.slider('نمو الطلب الخارجي %',-20,30,0); domestic_growth=st.slider('نمو الدخل المحلي %',-20,30,0)
-  run=st.form_submit_button('تشغيل السيناريو',type='primary')
- if run:
-  cons={'حصة التمويل الحكومي %':gov,'سقف الاستثمار الحكومي':cap if cap_on else None,'توافر الكهرباء %':elec,'توافر الوقود والغاز %':gas,'توافر المياه %':water,'توافر العمالة %':labor,'تغير سعر الصرف %':fx,'هدف إحلال الواردات %':sub,'نمو الطلب الخارجي %':ext_growth,'نمو الدخل المحلي %':domestic_growth}
-  try:
-   if typ=='زيادة الاستثمار' and split_on:
-    if abs(sum(project_mix.values())-100)>1e-6: raise ValueError('مجموع توزيع الاستثمار يجب أن يساوي 100%.')
-    parts=[]
-    for pn,pct in project_mix.items():
-     if pct>0: parts.append(simulate(model,label_to_code[sec],typ,amount*pct/100,pn,cons,st.session_state.get('elasticity',model['elasticity'])))
-    df=parts[0][0].copy(); total_keys=parts[0][1].keys()
-    for col in df.columns:
-     if col not in ['رمز القطاع','القطاع']: df[col]=sum(x[0][col].to_numpy(float) for x in parts)
-    tot={k:sum(x[1][k] for x in parts) for k in total_keys}; controls={'توزيع الاستثمار حسب نوع المشروع':project_mix,**cons}; project='مزيج استثماري'
-   else:
-    df,tot,controls=simulate(model,label_to_code[sec],typ,amount,project,cons,st.session_state.get('elasticity',model['elasticity']))
-   case={'name':f'{sec} | {typ} | {project} | {amount:,.0f}','df':df,'totals':tot,'controls':controls,'sector':label_to_code[sec],'shock':typ,'amount':amount,'project':project}
-   st.session_state.last_case=case; st.session_state.cases.append(case)
-  except Exception as e: st.error(str(e))
- if 'last_case' in st.session_state:
-  case=st.session_state.last_case; t=case['totals']; st.subheader('النتائج الإجمالية')
-  cols=st.columns(4)
-  for col,label,k in zip(cols,['الإنتاج','القيمة المضافة','الصادرات','العمالة'],['التغير في الإنتاج','التغير في القيمة المضافة','التغير في الصادرات','التغير في العمالة']): col.metric(label,fmt(t[k]))
-  st.dataframe(case['df'],use_container_width=True,hide_index=True)
-  fig=px.bar(case['df'],x='القطاع',y='التغير في الإنتاج',title='التغير في الإنتاج حسب القطاع'); st.plotly_chart(fig,use_container_width=True)
-  if st.button('حفظ السيناريو للمقارنة'): st.success('السيناريو محفوظ في الجلسة.')
-
-elif key=='مقارنة القطاعات':
- st.header(T[key]);
- with st.form('screen'):
-  amount=st.number_input('قيمة الاستثمار المتماثل لكل قطاع (مليون د.ع)',min_value=0.0,value=1000.0,step=100.0); split_all=st.checkbox('تقسيم الاستثمار بين أنواع المشروعات في كل قطاع'); project=st.selectbox('نوع المشروع عند عدم التقسيم',['مشروع جديد','تحديث مشروع قائم','إعادة تأهيل','توسعة مشروع قائم']); project_mix_all={}
-  if split_all:
-   st.caption('توزيع الاستثمار نفسه يطبق على كل قطاع من القطاعات الخمسة عشر.')
-   mixcols=st.columns(4)
-   for j,n in enumerate(['مشروع جديد','تحديث مشروع قائم','إعادة تأهيل','توسعة مشروع قائم']): project_mix_all[n]=mixcols[j].number_input(n+' %',min_value=0.0,max_value=100.0,value=25.0,step=5.0,key='all_mix_'+str(j))
-  elec=st.slider('توافر الكهرباء %',0,100,100); gas=st.slider('توافر الوقود والغاز %',0,100,100); water=st.slider('توافر المياه %',0,100,100); fx=st.slider('تغير سعر الصرف %',-30,60,0); ext_growth=st.slider('نمو الطلب الخارجي %',-20,30,0); domestic_growth=st.slider('نمو الدخل المحلي %',-20,30,0); run=st.form_submit_button('تشغيل المقارنة على القطاعات الـ15',type='primary')
- if run:
-  cons={'توافر الكهرباء %':elec,'توافر الوقود والغاز %':gas,'توافر المياه %':water,'تغير سعر الصرف %':fx,'نمو الطلب الخارجي %':ext_growth,'نمو الدخل المحلي %':domestic_growth}
-  if split_all and abs(sum(project_mix_all.values())-100)>1e-6: st.error('مجموع نسب توزيع الاستثمار يجب أن يساوي 100%.')
-  else: st.session_state.sector_screen_results=screen_all_sectors(model,amount,project,cons,st.session_state.get('elasticity',model['elasticity']),project_mix_all if split_all else None)
- if 'sector_screen_results' in st.session_state:
-  d=st.session_state.sector_screen_results; st.dataframe(d,use_container_width=True,hide_index=True)
-  metric=st.selectbox('المؤشر المراد مقارنته', ['التغير في الإنتاج','التغير في القيمة المضافة','التغير في الصادرات','التغير في العمالة','التغير في الواردات الوسيطة','إجمالي الاستثمار'])
-  st.plotly_chart(px.bar(d,x='القطاع',y=metric,title=metric),use_container_width=True)
-  st.button('الانتقال إلى إدخال الأوزان النسبية للأهداف' if ar else 'Enter user-defined objective weights',type='primary',key='go_weights',on_click=_go_weights)
-
-elif key=='المفاضلة':
- st.header(T[key]); st.info('لا توجد أوزان جاهزة. أدخل الأوزان التي تعكس أولوياتك، ويجب أن يساوي مجموعها 100%.')
- if 'sector_screen_results' not in st.session_state: st.warning('شغّل المقارنة القطاعية أولاً لتوفير نتائج القطاعات الخمسة عشر.'); st.stop()
- goals=['الإنتاج','القيمة المضافة','الصادرات','العمالة','خفض الواردات','خفض كثافة الطاقة','خفض كثافة المياه']
- with st.form('weights'):
-  selected=st.multiselect('اختر الأهداف التي تريد المفاضلة بينها',goals,default=['الإنتاج','القيمة المضافة','الصادرات','العمالة'])
-  weights={}
-  for g in selected: weights[g]=st.number_input(f'وزن {g} (%)',min_value=0.0,max_value=100.0,value=0.0,step=5.0,key='w_'+g)
-  run=st.form_submit_button('حساب ترتيب القطاعات')
- if run:
-  try: st.session_state.ranking=weighted_ranking(st.session_state.sector_screen_results,weights)
-  except Exception as e: st.error(str(e))
- if 'ranking' in st.session_state:
-  st.dataframe(st.session_state.ranking,use_container_width=True,hide_index=True); st.plotly_chart(px.bar(st.session_state.ranking,x='القطاع',y='الدرجة المركبة من 100'),use_container_width=True)
-
-elif key=='مقارنة السيناريوهات':
- st.header(T[key]);
- if not st.session_state.cases: st.info('شغّل سيناريوهات واحفظها أولاً.')
- else:
-  rows=[{'السيناريو':c['name'],**c['totals']} for c in st.session_state.cases]; comp=pd.DataFrame(rows); st.dataframe(comp,use_container_width=True,hide_index=True); metric=st.selectbox('مؤشر المقارنة',list(st.session_state.cases[0]['totals'].keys())); st.plotly_chart(px.bar(comp,x='السيناريو',y=metric),use_container_width=True)
-
-elif key=='النتائج والتقارير':
- st.header(T[key]); st.subheader('لوحة الرسوم البيانية')
- if 'last_case' not in st.session_state: st.info('شغّل سيناريو واحداً على الأقل لعرض النتائج وإعداد التقرير.'); st.stop()
- case=st.session_state.last_case; df=case['df']; t=case['totals']
- fig=px.bar(df,x='القطاع',y=['التغير في الإنتاج','التغير في القيمة المضافة'],barmode='group'); st.plotly_chart(fig,use_container_width=True)
- st.plotly_chart(px.bar(df,x='القطاع',y='التغير في الصادرات'),use_container_width=True); st.plotly_chart(px.bar(df,x='القطاع',y='التغير في العمالة'),use_container_width=True)
- st.subheader('إعداد تقرير تفصيلي لصانع القرار')
- st.write('يتضمن الملخص التنفيذي، وصف السيناريو، نوع المشروع، القيود، المرونات، النتائج القطاعية، تحليل الحساسية، الافتراضات، المخاطر والتوصيات.')
- from docx import Document
- doc=Document(); doc.add_heading('تقرير تقييم سيناريو السياسة الصناعية – العراق',0); doc.add_paragraph(f"تاريخ الإعداد: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
- doc.add_heading('1. الملخص التنفيذي',level=1)
- doc.add_paragraph(f"السيناريو: {case['name']}. بلغ التغير المحسوب في الإنتاج {t['التغير في الإنتاج']:,.2f} مليون دينار، والقيمة المضافة {t['التغير في القيمة المضافة']:,.2f} مليون دينار، والصادرات {t['التغير في الصادرات']:,.2f} مليون دينار، والعمالة {t['التغير في العمالة']:,.2f} وظيفة وفق معاملات النموذج الحالية.")
- doc.add_heading('2. وصف السيناريو والقيود',level=1); doc.add_paragraph(str(case['controls']))
- doc.add_heading('3. النتائج القطاعية',level=1); table=doc.add_table(rows=1,cols=len(df.columns)); table.style='Table Grid'
- for cell,val in zip(table.rows[0].cells,df.columns): cell.text=str(val)
- for _,row in df.iterrows():
-  cells=table.add_row().cells
-  for cell,val in zip(cells,row): cell.text=f'{val:,.3f}' if isinstance(val,(float,np.floating)) else str(val)
- doc.add_heading('4. الافتراضات والحدود',level=1); doc.add_paragraph('المعاملات الاسترشادية ليست تقديرات عراقية مرصودة. النتائج محاكاة مشروطة بالبيانات والمرونات والقيود المدخلة، ولا تمثل توقعاً رسمياً أو دراسة جدوى مالية.')
- buf=BytesIO(); doc.save(buf); st.download_button('تنزيل تقرير صانع القرار (Word)',buf.getvalue(),file_name='IIPS_Decision_Maker_Report.docx',mime='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
- xbuf=BytesIO()
- with pd.ExcelWriter(xbuf,engine='openpyxl') as writer: df.to_excel(writer,index=False,sheet_name='Sector results'); pd.DataFrame([t]).to_excel(writer,index=False,sheet_name='Summary'); pd.DataFrame([case['controls']]).to_excel(writer,index=False,sheet_name='Assumptions'); st.session_state.get('elasticity',model['elasticity']).to_excel(writer,index=False,sheet_name='Elasticities')
- st.download_button('تنزيل النتائج (Excel)',xbuf.getvalue(),file_name='IIPS_Scenario_Results.xlsx')
+else:
+    for k,d in st.session_state.saved2.items(): st.subheader(k); st.dataframe(d); st.download_button('CSV',d.to_csv(index=False).encode('utf-8-sig'),k+'.csv',key='saved'+k)
