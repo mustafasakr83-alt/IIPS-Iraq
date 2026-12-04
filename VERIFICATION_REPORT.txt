@@ -1,0 +1,1 @@
+90 numerical cases passed (15 sectors x 3 scenarios x 2 amounts). B column sums, Leontief inverse, output equation, investment reconciliation and direct output targets verified. Streamlit UI and cloud deployment not tested. Policy tools remain separate training exercises.
